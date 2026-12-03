@@ -174,3 +174,21 @@ def test_native_rtc_rpc_and_three_video_roundtrip(tmp_path):
         assert learner.agent.buffer.size()==2
         assert len(list((tmp_path/'native').glob('videos/chunk-000/*/episode_000000.mp4')))==3
     finally:learner.close()
+
+
+def test_raw_frame_journal_avoids_deflate_and_preserves_exact_post_action_arrays(tmp_path):
+    import zipfile
+    cfg=settings(tmp_path)
+    session=OnlineDSRL(cfg,Frozen(),Reward(),device='cpu')
+    try:
+        episode=collect(session)
+        path=tmp_path/'replay'/episode/'step-000000.npz'
+        with zipfile.ZipFile(path) as archive:
+            assert all(x.compress_type==zipfile.ZIP_STORED for x in archive.infolist())
+        with np.load(path,allow_pickle=False) as saved:
+            np.testing.assert_array_equal(saved['post_frame'],observation(1)['images']['cam_high'])
+            np.testing.assert_array_equal(saved['next_state'],observation(1)['state'])
+            assert saved['source_time']==observation(0)['_residual_capture_time']
+            assert saved['next_source_time']==observation(1)['_residual_capture_time']
+    finally:
+        session.close()

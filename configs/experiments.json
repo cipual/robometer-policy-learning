@@ -232,6 +232,102 @@
           }
         }
       }
+    },
+    "dsrl_actor_teacher_online": {
+      "steps": {
+        "online": {
+          "depends_on": [],
+          "config_file": "config/train.json",
+          "files": {
+            "config/train.json": "${configs.train}",
+            "config/vla.json": "${configs.vla}",
+            "config/actor_teacher.json": "${configs.actor_teacher}",
+            "config/noise_delta.json": "${configs.noise_delta}"
+          },
+          "commands": {
+            "vla": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "taskset",
+              "-c",
+              "2,3",
+              "${python}",
+              "-m",
+              "process.serve_frozen_vla",
+              "--config",
+              "${run_dir}/config/vla.json"
+            ],
+            "actor_teacher": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "taskset",
+              "-c",
+              "4,5",
+              "${python}",
+              "-m",
+              "process.serve_actor_teacher",
+              "--config",
+              "${run_dir}/config/actor_teacher.json"
+            ],
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "taskset",
+              "-c",
+              "0,1",
+              "${python}",
+              "-m",
+              "process.online_dsrl",
+              "--config",
+              "${run_dir}/config/train.json",
+              "--resume",
+              "${run_dir}/outputs/online/ckpt/resume-initial.pt"
+            ],
+            "client": [
+              "${python}",
+              "-m",
+              "process.start_dsrl_client",
+              "--config",
+              "${run_dir}/config/train.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "online"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}"
+          },
+          "commands": {
+            "import": [
+              "${python}",
+              "-m",
+              "process.import_recorded_eval",
+              "--config",
+              "${run_dir}/config/evaluate.json"
+            ]
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate"
+        ],
+        "required_files": {
+          "online": [
+            "outputs/online/training_summary.json"
+          ],
+          "evaluate": [
+            "outputs/evaluate/test/summary.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
     }
   }
 }

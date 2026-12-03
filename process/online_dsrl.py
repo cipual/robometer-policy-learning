@@ -145,7 +145,11 @@ class OnlineDSRL:
         if ep.pending is not None:
             ep.frames.append(obs['images']['cam_high'].copy())
             pending = ep.pending
-            ep.io_jobs.append(self.writer.submit(np.savez_compressed,
+            # Raw frame compression competes with rollout/learner CPU work and
+            # can leave seconds of queued writes at the factual end barrier.
+            # Store the identical arrays without deflate; admission still waits
+            # for every write and propagates any failure.
+            ep.io_jobs.append(self.writer.submit(np.savez,
                                 self._directory(ep) / f'step-{ep.published - 1:06d}.npz',
                                 action=pending['action'], state=pending['state'], next_state=obs['state'],
                                 source_time=pending['source_time'], next_source_time=t,
