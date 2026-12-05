@@ -19,6 +19,8 @@ class TransformerCriticConfig(BaseCriticConfig):
 
     # Action sequence parameters
     chunk_size: int = 10  # Expected action chunk size for Q-functions
+    sequence_condition_dim: int = 0
+    sequence_condition_key: str = 'noise_reference'
 
     # MLP parameters for feature extraction and output
     feature_hidden_dims: List[int] = (128,)  # MLP before transformer, None means direct input->transformer

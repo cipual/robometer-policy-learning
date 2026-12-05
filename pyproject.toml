@@ -37,6 +37,7 @@ dependencies = [
     "loguru",
     # Utilities
     "tqdm>=4.67.1",
+    "matplotlib>=3.8,<4",
     "rich>=14.0.0",
     "omegaconf>=2.3.0",
     # Image processing (for vision-based RL)

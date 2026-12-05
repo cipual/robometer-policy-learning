@@ -67,6 +67,8 @@ class BaseAlgorithm(abc.ABC):
             critic_copy = copy.deepcopy(base_critic)
             # Reset parameters for diversity
             reset_parameters(critic_copy)
+            if getattr(critic_copy, 'reference_projection', None) is not None:
+                torch.nn.init.zeros_(critic_copy.reference_projection.weight)
             if self.pooled_critic_features:
                 # Share transformer-specific heavy parts when available; MLP critics won't have these
                 if hasattr(base_critic, "obs_feature_extractor"):
@@ -77,6 +79,7 @@ class BaseAlgorithm(abc.ABC):
                     critic_copy.action_projection = getattr(base_critic, "action_projection", None)
                     critic_copy.obs_projection = getattr(base_critic, "obs_projection", None)
                     critic_copy.input_norm = getattr(base_critic, "input_norm", None)
+                    critic_copy.reference_projection = getattr(base_critic, "reference_projection", None)
                 # share mlp parts
                 if hasattr(base_critic, "obs_featurizer"):
                     critic_copy.obs_featurizer = base_critic.obs_featurizer

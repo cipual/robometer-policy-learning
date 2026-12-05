@@ -116,7 +116,7 @@ def main():
         raise ValueError('Expected the reviewed Dense frozen runtime contract')
     os.environ['CUDA_VISIBLE_DEVICES'] = str(cfg['physical_gpu'])
     os.environ['EXPO_COMPILE_MODE'] = cfg['compile_mode']
-    os.environ['EXPO_COMPILE_PREFIX'] = '1'
+    os.environ['EXPO_COMPILE_PREFIX'] = '1' if cfg['compile_mode'] else '0'
     os.environ['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
     sys.path[:0] = [str(Path(cfg['dense_root'])/'src'), str(Path(cfg['dense_root'])/'client/src')]
     import torch

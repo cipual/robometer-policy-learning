@@ -143,6 +143,11 @@ class TransformerActor(BaseActor):
             self.logits_processor = nn.Linear(final_hidden_dim, action_dim)
             self.action_dist = CategoricalDistribution(action_dim=action_dim)
 
+        self.reference_projection = None
+        if config.sequence_condition_dim:
+            self.reference_projection = nn.Linear(config.sequence_condition_dim, config.d_model, bias=False)
+            nn.init.zeros_(self.reference_projection.weight)
+
     def _forward(
         self, obs: torch.Tensor, actor_state: Any = None
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
@@ -156,6 +161,11 @@ class TransformerActor(BaseActor):
         Returns:
             Action distribution parameters for entire chunk sequence
         """
+
+        condition = None
+        if self.reference_projection is not None:
+            condition = obs[self.config.sequence_condition_key]
+            obs = {key: value for key, value in obs.items() if key != self.config.sequence_condition_key}
 
         def _infer_batch_size(o):
             if isinstance(o, dict):
@@ -191,6 +201,8 @@ class TransformerActor(BaseActor):
         # Repeat observation for each action step in the chunk
         # [batch_size, d_model] -> [batch_size, chunk_size, d_model]
         repeated_obs = obs_features.unsqueeze(1).repeat(1, self.config.chunk_size, 1)
+        if condition is not None:
+            repeated_obs = repeated_obs + self.reference_projection(condition)
 
         # Apply LayerNorm on input before positional encoding
         repeated_obs = self.input_norm(repeated_obs)

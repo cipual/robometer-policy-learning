@@ -19,6 +19,8 @@ class TransformerActorConfig(BaseActorConfig):
 
     # Chunking parameters
     chunk_size: int = 10  # Number of action chunks to predict
+    sequence_condition_dim: int = 0
+    sequence_condition_key: str = 'noise_reference'
 
     # MLP parameters for feature extraction and output
     feature_hidden_dims: List[int] = None  # MLP before transformer, None means direct obs->transformer

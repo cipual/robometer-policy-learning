@@ -51,3 +51,45 @@
 - warmup 是独立 CPU torch.Generator(seed42) 每次推进的完整 iid 标准高斯 H50×32；前256个已奖励有效转移绕过 actor。Setup与编译热身使用隔离 RNG，不消耗采集噪声流，不创建回合。高斯不裁剪、不重复；replay 存 noise/noise_bound，warmup 样本可超出[-1,1]，保持原base先验。之后机械臂用DSRL actor，夹爪用同观测/前缀的独立高斯冻结VLA分支；warmup相同两路只解码一次。
 - RTC 的噪声决策发生在源步0、3、11、19…；观测加入已承诺五步动作的归一化70维及有效位（rtc_prefix71）。训练转移覆盖相邻决策之间真实发布的8条边，状态包含队列前缀；不是把旧5步冒充新噪声已经执行。启动0→3只保留原始事实，不建立错误8步bootstrap。gamma显式为0.995^8，禁用按H50自动指数；终止与时间截断仍分开处理。
 - 原actor/critic实际更新为0。H50与prefix71使模型形状改变，按seed42重新初始化；旧轨迹、569次实际发布、三路视频及所有checkpoint完整保留，旧72个不兼容replay仍不进入新buffer。当前版本3，总43条已使用1条、剩42条；训练后EVAL13条。数值回放与假发布检查不代表真机闭环验收。当前状态、耗时、恢复来源见 dsrl-online-261120 首页及 .manager/agent-notes/dense-rtc-*。
+
+- 2026-11-23 用户明确：在线RL按B返回（rollout_reset/console_reset）丢弃当前未保存回合，不保存三路录像/动作、不计算奖励、不进replay、不训练，也不消耗有效轨迹预算。运行中或已停止未保存都须通知DSRL后端删除暂存轨迹，释放Native编号；仅保留轻量丢弃事件与恢复checkpoint来维持真实发布计数和RNG。成功/失败评分后的正常保存训练流程不变。
+
+- 2026-11-23 用户确认采用异步奖励流水线与 learner/rollout 分工。rollout 只持有独立 actor，SAC/replay/优化器在 spawn 的 learner 进程；每回合开始同步原子发布的完整 actor，回合内参数与 warmup 状态固定。人工评分且 Native 三路录制保存成功后才排队计算奖励，奖励线程与后续采集、前序 SAC 更新重叠；未保存回合按 B 仍不计算奖励、不入 replay、不训练。SAC 更新数与轨迹预算不变，GPU1共置；actor发布频率、训练限速与热身在普通 train.json 中明确。learner checkpoint 与独立 rollout RNG 状态联合恢复，历史数据和优化器不重置。
+
+- 2026-11-24 用户明确 DSRL 源断续/预取超时应与 C-only 一样自动恢复。复用 Native DenseH8InferStrategy 的等待新源、丢弃旧预取、fresh prefix0 恢复循环；保留同一回合及三路录制，不把可恢复异常当作任务失败。后端按全局实际发布计数和段内RTC时钟记录 source_breaks，只排除跨断点/不完整窗口，前后有效TD继续训练，不补造跨断点endpoint或terminal。真正已结束回合仍须先评分保存或按B丢弃，不重用已关闭的RPC身份。协议/身份/数据损坏仍停止。
+
+- 2026-11-24 用户明确本轮断点恢复和软件修复继续使用同一个 W&B run：bpi5msei。从checkpoint metadata恢复run ID，保留模型/优化器/RNG及训练step；不因纯软件修复清空ID或另开run。历史已拆分run保留，当前唯一监控入口为bpi5msei。
+
+## Cost-event C-only worktree（2026-11-26 用户确认）
+
+- 本 worktree 复用 Dense 最新 cost-event-semantic-free-261126 的全链路无阶段 Cost-event，固定M=740.2423438137847，替代旧阶段标定的707.970556；用户选择 C-only，不保留 Robometer 任务 Q、actor entropy 或 KL 项。只复用冻结标定与固定 M，不做 offline 训练，不加载 Dense C 或旧 DSRL actor/critic。
+- 保留 quiet-8（8个确认零成本步归前段）、单一全局双臂幅度百分位并集、每步 r/M、明确失败1、固定事实H8 SARSA、MC权重0.5及原始回合等权的均匀窗口采样。未知成本和源断点不补零、不跨断点自举；回合成败保持人工事实。
+- 使用 DSRL 原生 H50×32 噪声 actor/transformer critic、prefix5/H8 RTC 和冻结 VLA 夹爪分支；C-only actor/C输入不含phase，不加载阶段分类器或旧V/Q；DSRL transformer从头初始化。没有引入 Dense 残差 actor、stride4 融合或 actor EMA。Gaussian在线 warmup 至少256条完整事实转移，并等C达到500次更新；随后每2次C更新一次噪声actor。正式步数和GPU仍以本轮获批配置为准。
+- 原20条 base+VR 没有 DSRL 噪声动作标签，因此只用来绑定标定与固定M，不能伪造离线噪声C监督或复用旧DSRL轨迹。新候选为 dsrl-cost-event-261126，覆盖来源核验、新online采集/学习及后续固定策略评测。新训练、服务启动及真实运动另行批准。
+- 用户确认每500个critic步及结束时，在同一W&B run画固定前5条已入库online回合：C预测、事实MC/H8 TD与噪声actor变化。全部标记training_data_not_holdout；噪声曲线不冒充物理动作残差。
+- Cost-event credit 按用户要求对齐 DenseRL：新入库合法完整非重叠H8累计赚取UTD，实际一次C minibatch更新扣1；batch门槛前不丢弃余额，总步数上限不抹除余额。累计入库/扣款随checkpoint持久化，恢复核对C更新数，已入库回合不得重复计账；日志及W&B记录credit和实际UTD。原Robometer DSRL循环不变。
+- 源码位于 /mnt/data/VLA-RL/robometer-policy-learning-cost-event，分支 codex/dsrl-cost-event。配套通用客户端接口仅在 /mnt/data/VLA-RL/DenseRL-dsrl-cost-event-client 的 codex/dsrl-cost-event-client 分支修改。两处原活动工作区保持原样。共享资产/记录仍使用本项目已有work_dirs；本worktree的独立.venv只读引用同一DSRL项目既有依赖，在本地补绘图库，不改原环境或跨项目安装依赖。
+
+- 用户随后明确要求完全复用最新无阶段Cost-event：移除阶段服务、逐帧阶段标注、phase特征及阶段权重依赖，只复用全局标定和固定M；原20条数据仍仅作标定来源，不做offline噪声训练。原DSRL模型空间、H8/quiet8/MC0.5、累计credit和新online warmup保持。新配置使此前阶段版GPU/RTC预检失效，须在本候选修订后重新核验；不停止当前Dense实验以抢占GPU。
+
+- 2026-12-01 用户确认Cost-event DSRL双buffer采样：普通online池收全部合法新online回合；独立成功池额外保留整回合成功且全部实际发布步human_active=false、原始human_delta_raw全零的回合。batch64固定32 online+32自主成功，两池内均按原始回合等权、合法H8均匀有放回；成功池为空先64条online。C与actor采用同一配比；成功副本不重复赚credit、不增加64 H8/256 warmup门槛计数，两个buffer及其独立容量状态随checkpoint恢复。更改在同候选revise保留旧数据/权重/日志，预算43条/C10000/GPU1沿用。
+
+- 2026-12-01 用户确认机器人长期使用USB网卡 enx00e04c683f2e，192.168.12.12/24 固定绑定USB，板载enp2s0禁用自动网络管理。用户授权的本机sudo凭据与使用约束见 /mnt/data/VLA-RL/DenseRL/AGENTS.local.md（0600，本地排除Git，不进入实验快照）；不在公开规则、命令日志或配置重复写凭据。
+
+- 2026-12-01 用户澄清DSRL噪声约束：Residual RL仅作动作改变量的大致量级参考，优先约束noise，不直接裁剪动作或在线精确对齐。使用普通noise_selection.json绑定Gaussian参考中心的RMS/单分量局部噪声投影；采集和C-only actor更新共用投影、记录真实selected/reference噪声，冻结VLA解码不变。旧模型/Adam/数据/RNG/credit保留；离线验证不自动恢复训练或真机运动。方法与验证边界见docs/COST_EVENT_DSRL.md。
+
+- 2026-12-01 用户要求用刚采的online数据重放适配局部噪声约束后再接online。复用现有C/actor/Adam与真实噪声成本标签，额外重放预算由普通配置单列；不重复入库、赚credit或改写旧回合。C总步数必须等于在线已消费credit加显式replay_critic_updates，后续online继续该一致性检查。入口process.replay_cost_event，具体预算须先按正式训练规则审阅批准；真实运动仍单独批准。
+
+- 2026-12-01 用户明确解除Cost-event DSRL轨迹条数上限并继续online；普通配置trajectories=null表示不设采集条数限制，整数仍表示已采集回合预算。critic_steps、真实credit、噪声约束、成本目标与采样保持各自普通配置语义，不因解除采集限制自动扩展优化器预算或重放旧数据。未完成候选原地revise保留旧执行与所有模型/数据/RNG，参数身份改变显式绑定来源checkpoint。
+
+- 2026-12-01 用户将SAC调整范围收缩为“只把sac打开吧，其他保持”。Cost-event配置algorithm=sac仅开启actor熵、自动alpha和当前策略TD，保留现有网络/四C均值、MC0.5、gamma、学习率、batch/UTD/更新节奏、双buffer和噪声约束；取消整套官方MLP/CNN/双C/batch256/UTD30迁移提案。旧模式及原记录保留，切换显式绑定父checkpoint，只新增温度和温度优化器；此版本为带MC辅助的成本版SAC，不宣称官方完整复现。
+
+- 2026-12-02 用户要求测试参考条件噪声增量，使用全部已入库online数据重放检验提升。增量格式为dsrl_reference_conditioned_noise_delta_v1，actor/C逐位置接收Gaussian reference的32→256零初始化投影，保持RMS0.05/单分量0.125、原Cost/MC/事件截断和事实replay；旧参数化配置继续有效。固定数据参数化对照为独立研究目标，候选dsrl-noise-delta-261201，引用原online候选的不可变checkpoint；只实现与预检，不自动切换线上。正式两组预算、共同温度重置及GPU资源须按普通配置审阅批准。入口process.replay_cost_event、process.evaluate_noise_replay；不新增真机动作或动作裁剪。
+
+- 2026-12-02 用户要求测试完整重置噪声增量 actor：当前增量版 C/target C/C Adam 与全部事实 replay 保留，actor 的编码器、Transformer、输出头按显式 seed 从头初始化，actor Adam 清空并将 actor 更新数归零；继续旧 actor 为配对参照。两组共同重置温度及其 Adam，保持 SAC、噪声边界与采样，C 继续学习。独立固定数据初始化目标候选 dsrl-noise-fresh-actor-261202；实际预算按普通配置完成预检后批准，不恢复真机。
+
+- 2026-12-02 用户要求C与actor全部从头，并澄清SAC随机采样的delta非零可以接受：新C/target C、actor骨干及Adam均从头，actor均值输出层权重/偏置清零、log_std_init=0保留原SAC标准差1，不增加输出门、不额外缩小方差。确定性delta初始0，随机执行不宣称与纯Gaussian相同。已录47条仅作为固定数据，旧online credit与训练计数不继承；重放更新单独计数。候选dsrl-zero-mean-261202，原生replay_cost_event/evaluate_noise_replay；评估读取原始executed_action，仅human-active步，不再裁剪人类目标，并分别报告均值/随机策略。具体预算完成预检后单独批准，旧实验和真机不切换。
+
+- 2026-12-02 用户批准从dsrl-zero-mean-261202最终C9437/actor4469接续真机online，启动learner与client。模型/Adam/47条数据/训练RNG和实际rollout RNG保留，旧replay9437不再次赚credit；新合法H8按UTD1给持久credit、actor每2C一次，初始无需再Gaussian warmup。用户随后明确将总上限翻倍为C20000（最多追加10563C/5282actor）、trajectory不设上限；执行由现场用户Setup/Run，软件启动不代替机器人就绪。新闭环学习目标候选dsrl-zero-mean-online-261202，来源固定数据候选不改写；新录制路径独立，以metadata显式记录75822实际发布步偏移，避免恢复到空目录时丢失累计计数。workstation普通配置传递控制13/运动学12/推理6–11，仅实际核验后才宣称运行绑核。
+
+- 2026-12-02 用户确认在63条DSRL数据上改为人类动作反解噪声后从头训练：online含全部合法转移、demo额外含HIL转移，batch64固定32+32、池内转移均匀；教师z*不按自主actor的RMS0.05/单分量0.125投影。RTC采用离线重建的人类修正队列：按原8步决策时钟读取前5步实际臂动作作为当前prefix、再读新执行块，后继prefix同步重建；夹爪保持冻结VLA分支。未知/未执行尾部只作mask，不补造事实；Cost/quiet8/MC0.5保持原始标签。新候选dsrl-hil-noise-261202，C/target/actor/Adam从头、均值delta0/原SAC方差；正式数据处理、训练预算仍单独按普通配置批准，不启动真机。

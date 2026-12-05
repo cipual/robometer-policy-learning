@@ -233,6 +233,722 @@
         }
       }
     },
+    "dsrl_cost_event_online": {
+      "steps": {
+        "reference": {
+          "depends_on": [],
+          "config_file": "config/reference.json",
+          "files": {
+            "config/reference.json": "${configs.reference}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.check_cost_event_reference",
+              "--config",
+              "${run_dir}/config/reference.json"
+            ]
+          }
+        },
+        "online": {
+          "depends_on": [
+            "reference"
+          ],
+          "config_file": "config/train.json",
+          "files": {
+            "config/train.json": "${configs.train}",
+            "config/vla.json": "${configs.vla}",
+            "config/benchmark.json": "${configs.benchmark}",
+            "config/cpu_benchmark.json": "${configs.cpu_benchmark}",
+            "config/probe.json": "${configs.probe}",
+            "config/concurrent_learner.json": "${configs.concurrent_learner}",
+            "config/concurrent_probe.json": "${configs.concurrent_probe}",
+            "config/noise_selection.json": "${configs.noise_selection}",
+            "config/noise_selection_probe.json": "${configs.noise_selection_probe}",
+            "config/replay.json": "${configs.replay}",
+            "config/replay_source_online.json": "${configs.replay_source_online}",
+            "config/replay_smoke.json": "${configs.replay_smoke}",
+            "config/replay_decode.json": "${configs.replay_decode}"
+          },
+          "commands": {
+            "noise_probe": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "CUDA_VISIBLE_DEVICES=",
+              "${python}",
+              "-m",
+              "process.probe_noise_selection",
+              "--config",
+              "${run_dir}/config/noise_selection_probe.json"
+            ],
+            "benchmark": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.benchmark_dsrl",
+              "--config",
+              "${run_dir}/config/benchmark.json"
+            ],
+            "cpu_benchmark": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.benchmark_dsrl",
+              "--config",
+              "${run_dir}/config/cpu_benchmark.json"
+            ],
+            "probe": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.probe_cost_event",
+              "--config",
+              "${run_dir}/config/probe.json"
+            ],
+            "vla": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.serve_frozen_vla",
+              "--config",
+              "${run_dir}/config/vla.json"
+            ],
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.online_dsrl",
+              "--config",
+              "${run_dir}/config/train.json"
+            ],
+            "client": [
+              "${python}",
+              "-m",
+              "process.start_dsrl_client",
+              "--config",
+              "${run_dir}/config/train.json"
+            ],
+            "replay": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/replay.json"
+            ],
+            "replay_smoke": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/replay_smoke.json"
+            ],
+            "replay_decode": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "CUDA_VISIBLE_DEVICES=",
+              "${python}",
+              "-m",
+              "process.probe_noise_selection",
+              "--config",
+              "${run_dir}/config/replay_decode.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "online"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}"
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate"
+        ],
+        "required_files": {
+          "reference": [
+            "outputs/reference/contract.json"
+          ],
+          "online": [
+            "outputs/online/training_summary.json",
+            "outputs/online/metrics.jsonl",
+            "outputs/online/val/vis/final.json"
+          ],
+          "evaluate": [
+            "outputs/evaluate/test/summary.json",
+            "outputs/evaluate/test/scores.csv"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
+    "dsrl_noise_delta_replay": {
+      "steps": {
+        "control": {
+          "depends_on": [],
+          "config_file": "config/replay_control.json",
+          "files": {
+            "config/replay_control.json": "${configs.control}",
+            "config/control_online.json": "${configs.control_online}",
+            "config/noise_control.json": "${configs.noise_control}",
+            "config/source_online.json": "${configs.source}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/replay_control.json"
+            ]
+          }
+        },
+        "delta": {
+          "depends_on": [],
+          "config_file": "config/replay_delta.json",
+          "files": {
+            "config/replay_delta.json": "${configs.delta}",
+            "config/delta_online.json": "${configs.delta_online}",
+            "config/noise_delta.json": "${configs.noise_delta}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/replay_delta.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "control",
+            "delta"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}",
+            "config/evaluate_vla.json": "${configs.evaluate_vla}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.evaluate_noise_replay",
+              "--config",
+              "${run_dir}/config/evaluate.json"
+            ],
+            "vla": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.serve_frozen_vla",
+              "--config",
+              "${run_dir}/config/evaluate_vla.json"
+            ]
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate"
+        ],
+        "required_files": {
+          "control": [
+            "outputs/control/summary.json"
+          ],
+          "delta": [
+            "outputs/delta/summary.json"
+          ],
+          "evaluate": [
+            "outputs/evaluate/report.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
+    "dsrl_noise_actor_initialization": {
+      "steps": {
+        "continued": {
+          "depends_on": [],
+          "config_file": "config/replay_continued.json",
+          "files": {
+            "config/replay_continued.json": "${configs.continued}",
+            "config/continued_online.json": "${configs.continued_online}",
+            "config/noise_delta.json": "${configs.noise_delta}",
+            "config/source_online.json": "${configs.source}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/replay_continued.json"
+            ]
+          }
+        },
+        "fresh": {
+          "depends_on": [],
+          "config_file": "config/replay_fresh.json",
+          "files": {
+            "config/replay_fresh.json": "${configs.fresh}",
+            "config/fresh_online.json": "${configs.fresh_online}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/replay_fresh.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "continued",
+            "fresh"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}",
+            "config/evaluate_vla.json": "${configs.evaluate_vla}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.evaluate_noise_replay",
+              "--config",
+              "${run_dir}/config/evaluate.json"
+            ],
+            "vla": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.serve_frozen_vla",
+              "--config",
+              "${run_dir}/config/evaluate_vla.json"
+            ]
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate"
+        ],
+        "required_files": {
+          "evaluate": [
+            "outputs/evaluate/report.json"
+          ],
+          "continued": [
+            "outputs/continued/summary.json"
+          ],
+          "fresh": [
+            "outputs/fresh/summary.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
+    "dsrl_cost_replay_scratch": {
+      "steps": {
+        "replay": {
+          "depends_on": [],
+          "config_file": "config/replay.json",
+          "files": {
+            "config/replay.json": "${configs.replay}",
+            "config/online.json": "${configs.online}",
+            "config/noise_delta.json": "${configs.noise_delta}",
+            "config/source_online.json": "${configs.source}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/replay.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "replay"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}",
+            "config/evaluate_vla.json": "${configs.evaluate_vla}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.evaluate_noise_replay",
+              "--config",
+              "${run_dir}/config/evaluate.json"
+            ],
+            "vla": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.serve_frozen_vla",
+              "--config",
+              "${run_dir}/config/evaluate_vla.json"
+            ]
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate"
+        ],
+        "required_files": {
+          "replay": [
+            "outputs/replay/summary.json"
+          ],
+          "evaluate": [
+            "outputs/evaluate/report.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
+    "dsrl_cost_resume_online": {
+      "steps": {
+        "online": {
+          "depends_on": [],
+          "config_file": "config/train.json",
+          "files": {
+            "config/train.json": "${configs.train}",
+            "config/vla.json": "${configs.vla}",
+            "config/noise_delta.json": "${configs.noise_delta}"
+          },
+          "commands": {
+            "vla": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "taskset",
+              "-c",
+              "2,3",
+              "${python}",
+              "-m",
+              "process.serve_frozen_vla",
+              "--config",
+              "${run_dir}/config/vla.json"
+            ],
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "taskset",
+              "-c",
+              "0,1",
+              "${python}",
+              "-m",
+              "process.online_dsrl",
+              "--config",
+              "${run_dir}/config/train.json",
+              "--resume",
+              "${run_dir}/outputs/online/ckpt/resume-initial.pt"
+            ],
+            "client": [
+              "${python}",
+              "-m",
+              "process.start_dsrl_client",
+              "--config",
+              "${run_dir}/config/train.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "online"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}"
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate"
+        ],
+        "required_files": {
+          "online": [
+            "outputs/online/training_summary.json"
+          ],
+          "evaluate": [
+            "outputs/evaluate/test/summary.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
+    "dsrl_hil_noise": {
+      "steps": {
+        "replay": {
+          "depends_on": [
+            "invert"
+          ],
+          "config_file": "config/replay.json",
+          "files": {
+            "config/replay.json": "${configs.replay}",
+            "config/online.json": "${configs.online}",
+            "config/noise_delta.json": "${configs.noise_delta}",
+            "config/source_online.json": "${configs.source}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/replay.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "replay"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}",
+            "config/evaluate_vla.json": "${configs.evaluate_vla}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.evaluate_noise_replay",
+              "--config",
+              "${run_dir}/config/evaluate.json"
+            ],
+            "vla": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.serve_frozen_vla",
+              "--config",
+              "${run_dir}/config/evaluate_vla.json"
+            ]
+          }
+        },
+        "prepare": {
+          "depends_on": [],
+          "config_file": "config/prepare.json",
+          "files": {
+            "config/prepare.json": "${configs.prepare}"
+          },
+          "commands": {
+            "run": [
+              "taskset",
+              "-c",
+              "0,1",
+              "${python}",
+              "-m",
+              "process.prepare_hil_noise",
+              "--config",
+              "${run_dir}/config/prepare.json"
+            ]
+          }
+        },
+        "invert": {
+          "depends_on": [
+            "prepare"
+          ],
+          "config_file": "config/invert.json",
+          "files": {
+            "config/invert.json": "${configs.invert}"
+          },
+          "commands": {
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "${python}",
+              "-m",
+              "process.invert_hil_noise",
+              "--config",
+              "${run_dir}/config/invert.json"
+            ]
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate"
+        ],
+        "required_files": {
+          "replay": [
+            "outputs/replay/summary.json"
+          ],
+          "evaluate": [
+            "outputs/evaluate/report.json"
+          ],
+          "prepare": [
+            "outputs/prepare/manifest.json"
+          ],
+          "invert": [
+            "outputs/invert/manifest.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
+    "dsrl_hil_resume_online": {
+      "steps": {
+        "online": {
+          "depends_on": [],
+          "config_file": "config/train.json",
+          "files": {
+            "config/train.json": "${configs.train}",
+            "config/vla.json": "${configs.vla}",
+            "config/inverter.json": "${configs.inverter}",
+            "config/noise_delta.json": "${configs.noise_delta}"
+          },
+          "commands": {
+            "vla": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "taskset",
+              "-c",
+              "2,3",
+              "${python}",
+              "-m",
+              "process.serve_frozen_vla",
+              "--config",
+              "${run_dir}/config/vla.json"
+            ],
+            "inverter": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "taskset",
+              "-c",
+              "4,5",
+              "${python}",
+              "-m",
+              "process.serve_hil_inverter",
+              "--config",
+              "${run_dir}/config/inverter.json"
+            ],
+            "run": [
+              "env",
+              "-u",
+              "LD_LIBRARY_PATH",
+              "taskset",
+              "-c",
+              "0,1",
+              "${python}",
+              "-m",
+              "process.online_dsrl",
+              "--config",
+              "${run_dir}/config/train.json",
+              "--resume",
+              "${run_dir}/outputs/online/ckpt/resume-initial.pt"
+            ],
+            "client": [
+              "${python}",
+              "-m",
+              "process.start_dsrl_client",
+              "--config",
+              "${run_dir}/config/train.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "online"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}"
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate"
+        ],
+        "required_files": {
+          "online": [
+            "outputs/online/training_summary.json"
+          ],
+          "evaluate": [
+            "outputs/evaluate/test/summary.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
     "dsrl_actor_teacher_online": {
       "steps": {
         "online": {
@@ -324,6 +1040,269 @@
           ],
           "evaluate": [
             "outputs/evaluate/test/summary.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
+    "dsrl_hil_policy_validation": {
+      "steps": {
+        "validate": {
+          "depends_on": [],
+          "config_file": "config/validate.json",
+          "files": {
+            "config/validate.json": "${configs.validate}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.validate_hil_policy",
+              "--config",
+              "${run_dir}/config/validate.json"
+            ]
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "validate"
+        ],
+        "required_files": {
+          "validate": [
+            "outputs/validate/report.json"
+          ]
+        },
+        "summary_file": "README.md"
+      }
+    },
+    "dsrl_hil_adaptation": {
+      "steps": {
+        "teacher_data": {
+          "depends_on": [],
+          "config_file": "config/teacher_data.json",
+          "files": {
+            "config/teacher_data.json": "${configs.teacher_data}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.prepare_cost_replay",
+              "--config",
+              "${run_dir}/config/teacher_data.json"
+            ]
+          }
+        },
+        "behavior_data": {
+          "depends_on": [],
+          "config_file": "config/behavior_data.json",
+          "files": {
+            "config/behavior_data.json": "${configs.behavior_data}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.prepare_cost_replay",
+              "--config",
+              "${run_dir}/config/behavior_data.json"
+            ]
+          }
+        },
+        "teacher_rl": {
+          "depends_on": [
+            "teacher_data"
+          ],
+          "config_file": "config/teacher_rl.json",
+          "files": {
+            "config/teacher_rl.json": "${configs.teacher_rl}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/teacher_rl.json"
+            ]
+          }
+        },
+        "behavior_rl": {
+          "depends_on": [
+            "behavior_data"
+          ],
+          "config_file": "config/behavior_rl.json",
+          "files": {
+            "config/behavior_rl.json": "${configs.behavior_rl}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/behavior_rl.json"
+            ]
+          }
+        },
+        "hybrid": {
+          "depends_on": [
+            "actor_targets"
+          ],
+          "config_file": "config/hybrid.json",
+          "files": {
+            "config/hybrid.json": "${configs.hybrid}",
+            "config/hybrid_mean.json": "${configs.hybrid_mean}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/hybrid.json"
+            ],
+            "mean": [
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/hybrid_mean.json"
+            ]
+          }
+        },
+        "actor_targets": {
+          "depends_on": [
+            "behavior_data"
+          ],
+          "config_file": "config/actor_targets.json",
+          "files": {
+            "config/actor_targets.json": "${configs.actor_targets}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.prepare_actor_teachers",
+              "--config",
+              "${run_dir}/config/actor_targets.json"
+            ]
+          }
+        },
+        "evaluate": {
+          "depends_on": [
+            "teacher_rl",
+            "behavior_rl",
+            "hybrid",
+            "strong_mean",
+            "stochastic_teacher"
+          ],
+          "config_file": "config/evaluate.json",
+          "files": {
+            "config/evaluate.json": "${configs.evaluate}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.evaluate_hil_adaptation",
+              "--config",
+              "${run_dir}/config/evaluate.json"
+            ]
+          }
+        },
+        "strong_mean": {
+          "depends_on": [
+            "hybrid"
+          ],
+          "config_file": "config/strong_mean.json",
+          "files": {
+            "config/strong_mean.json": "${configs.strong_mean}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/strong_mean.json"
+            ]
+          }
+        },
+        "stochastic_teacher": {
+          "depends_on": [
+            "hybrid"
+          ],
+          "config_file": "config/stochastic_teacher.json",
+          "files": {
+            "config/stochastic_teacher.json": "${configs.stochastic_teacher}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.replay_cost_event",
+              "--config",
+              "${run_dir}/config/stochastic_teacher.json"
+            ]
+          }
+        },
+        "full_evaluate": {
+          "depends_on": [
+            "evaluate"
+          ],
+          "config_file": "config/full_evaluate.json",
+          "files": {
+            "config/full_evaluate.json": "${configs.full_evaluate}"
+          },
+          "commands": {
+            "run": [
+              "${python}",
+              "-m",
+              "process.evaluate_hil_adaptation",
+              "--config",
+              "${run_dir}/config/full_evaluate.json"
+            ]
+          }
+        }
+      },
+      "completion": {
+        "evaluation_steps": [
+          "evaluate",
+          "full_evaluate"
+        ],
+        "required_files": {
+          "teacher_data": [
+            "outputs/teacher_data/manifest.json"
+          ],
+          "behavior_data": [
+            "outputs/behavior_data/manifest.json"
+          ],
+          "teacher_rl": [
+            "outputs/teacher_rl/summary.json"
+          ],
+          "behavior_rl": [
+            "outputs/behavior_rl/summary.json"
+          ],
+          "hybrid": [
+            "outputs/hybrid/nll/summary.json",
+            "outputs/hybrid/mean/summary.json"
+          ],
+          "actor_targets": [
+            "outputs/actor_targets/manifest.json"
+          ],
+          "evaluate": [
+            "outputs/evaluate/final64/report.json"
+          ],
+          "strong_mean": [
+            "outputs/strong_mean/train/summary.json"
+          ],
+          "stochastic_teacher": [
+            "outputs/stochastic_teacher/train/summary.json"
+          ],
+          "full_evaluate": [
+            "outputs/full_evaluate/report.json"
           ]
         },
         "summary_file": "README.md"

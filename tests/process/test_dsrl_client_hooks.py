@@ -3,12 +3,37 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from core.app.handlers import control, recording
 from core.config import ConfigDict
 from core.recorder.episode import EpisodeLogger
 from core.types import Observation
 from robots.base import ActuatorGroup, ObservationSchema, Robot
+
+
+def test_cost_feedback_uses_kernel_raw_request_and_waits_for_publication_ack():
+    from process.dsrl_client import DSRLPolicyClient
+    from policy_client.base import PolicyRequestError
+    calls=[]
+    client=SimpleNamespace(metadata={'cost_event_feedback':True},_pending_cost_feedback=None,
+        episode_id='episode',_chunk_id='chunk',_row=0,
+        _request=lambda message:calls.append(message) or dict(stop_requested=False))
+    source={'_residual_capture_time':1.}
+    import pytest
+    with pytest.raises(PolicyRequestError,match='Missing measured'):
+        DSRLPolicyClient.record_execution(client,np.zeros(14),source)
+    assert not calls and client._row==0
+    raw=np.zeros((1,14),np.float32);raw[0,0]=.2
+    DSRLPolicyClient.prepare_cost_feedback(client,np.zeros(14),dict(human_delta_raw=raw,human_active=[True]))
+    def fail(message):raise PolicyRequestError('unconfirmed publication')
+    client._request=fail
+    with pytest.raises(PolicyRequestError):DSRLPolicyClient.record_execution(client,raw[0],source)
+    assert client._pending_cost_feedback is not None and client._row==0
+    client._request=lambda message:calls.append(message) or dict(stop_requested=False)
+    DSRLPolicyClient.record_execution(client,raw[0],source)
+    assert calls[0]['cost_feedback']['human_delta_raw'][0]==pytest.approx(.2)
+    assert client._pending_cost_feedback is None and client._row==1
 
 
 def test_publication_ack_is_after_transport_and_uses_the_same_source(monkeypatch):
@@ -100,3 +125,81 @@ def test_rtc_fault_aborts_learning_but_leaves_native_recording_saveable():
     client.end_episode()
     assert calls[0]['kind']=='abort' and calls[0]['episode_id']=='faulted-fixture'
     assert calls[1]=='reset' and client.episode_id is None
+
+
+def test_native_return_discards_backend_and_cancels_recording_without_save(monkeypatch):
+    calls=[]
+    runtime=SimpleNamespace(
+        policy=SimpleNamespace(discard_episode=lambda:calls.append('discard_rpc')),
+        rollout_episode_logger=SimpleNamespace(has_active_episode=True,
+            cancel_episode=lambda reason:calls.append('cancel_native')),
+        transport=SimpleNamespace(stop_collection=lambda:calls.append('stop_transport')))
+    monkeypatch.setattr(recording,'stop_collection_capture',lambda runtime:calls.append('stop_capture'))
+    recording.discard_rollout_episode(runtime)
+    assert calls==['stop_capture','discard_rpc','cancel_native','stop_transport']
+    assert not runtime.rollout_save_ready and not runtime.rollout_policy_actions
+
+
+def test_closed_dsrl_recording_cannot_restart_capture_or_clear_save_ready(monkeypatch):
+    import core.app.run as app
+    from core.app.state import SessionMode, SessionStatus
+    from process.dsrl_client import DSRLPolicyClient
+    client=object.__new__(DSRLPolicyClient)
+    client.episode_id=None
+    client.execution_error='Discontinuous DSRL source observations'
+    runtime=SimpleNamespace(web_phase='idle',policy=client,rollout_intervention_active=False,
+                            rollout_save_ready=True,rollout_save_reason='residual alignment error')
+    session=SimpleNamespace(mode=SessionMode.REAL,status=SessionStatus.READY,
+                            is_setup_done=True,step_index=698,last_error='')
+    def forbidden(*args,**kwargs):
+        raise AssertionError('closed trajectory restarted or changed its raw recording')
+    for name in ('run_warmup_and_start','start_collection_capture','start_inference_loop'):
+        monkeypatch.setattr(app,name,forbidden)
+    app._handle_web_command('web:run',ConfigDict({}),runtime,session)
+    assert 'cannot resume' in session.last_error and 'press B' in session.last_error
+    assert 'Discontinuous' in session.last_error
+    assert session.status is SessionStatus.READY and session.step_index==698
+    assert runtime.rollout_save_ready and runtime.rollout_save_reason=='residual alignment error'
+
+
+def test_dsrl_freeze_preserves_original_fault_and_active_episode_resume_is_valid():
+    from process.dsrl_client import DSRLPolicyClient
+    from policy_client.base import PolicyRequestError
+    client=object.__new__(DSRLPolicyClient)
+    client.episode_id='still-active';client.execution_error=None
+    assert client.validate_episode_resume() is None
+    client.execution_error='original source gap'
+    client.execution=SimpleNamespace(reset=lambda:None)
+    client.freeze_execution()
+    assert client.execution_error=='original source gap'
+    with pytest.raises(PolicyRequestError,match='original source gap'):
+        client.validate_episode_resume()
+
+
+def test_dsrl_reuses_dense_source_recovery_without_closing_recording():
+    from process.dsrl_strategy import DSRLRTCStrategy
+    from policy_client._dense_execution import DenseExecution
+    calls=[]
+    client=SimpleNamespace(clock_id='same-episode:0',fatal_error=None)
+    driver=DenseExecution(lambda frame,prefix:dict(actions=np.zeros((8,14),np.float32)),
+                         lambda frame,history,bundle,**kw:bundle)
+    client.execution=driver
+    client.prepare_initial=lambda obs:driver.prepare_initial(obs,obs['_residual_capture_time'])
+    client.observe=lambda obs:driver.observe(obs,obs['_residual_capture_time'])
+    client.published_action=driver.published
+    def censor(reason,wait=False):calls.append(reason);driver.censor(reason)
+    client.censor_execution=censor
+    strategy=DSRLRTCStrategy();strategy.bind_source_rtc(client);strategy.start_loop('test',None,None)
+    def obs(t):return dict(_residual_capture_time=t,state=np.zeros(14))
+    try:
+        assert not strategy.control_observation(obs(1.),'real')
+        assert strategy.control_observation(obs(1.067),'real')
+        action=strategy.pop_next_action();strategy.published_action(action)
+        assert not strategy.control_observation(obs(2.),'real')
+        assert len(calls)==1 and strategy.running
+        assert not strategy.control_observation(obs(2.),'real')  # Prepared frame is not republished.
+        assert strategy.control_observation(obs(2.067),'real')
+        action=strategy.pop_next_action();strategy.published_action(action)
+        assert driver.step==1 and strategy._source_wait is None and strategy.running
+        assert client.clock_id=='same-episode:0' and not client.fatal_error
+    finally:driver.close()

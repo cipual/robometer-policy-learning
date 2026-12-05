@@ -135,12 +135,17 @@ class TransformerCritic(BaseCritic):
 
         # Value head with LayerNorm
         self.value_head = nn.Linear(final_hidden_dim, 1)
+        self.reference_projection = None
+        if config.sequence_condition_dim:
+            self.reference_projection = nn.Linear(config.sequence_condition_dim, config.d_model, bias=False)
+            nn.init.zeros_(self.reference_projection.weight)
         # nn.Sequential(
         #    #nn.LayerNorm(final_hidden_dim),
         #    nn.Linear(final_hidden_dim, 1)
         # )
 
-    def _process_actions(self, obs_features: torch.Tensor, action: torch.Tensor, batch_size: int) -> torch.Tensor:
+    def _process_actions(self, obs_features: torch.Tensor, action: torch.Tensor, batch_size: int,
+                         condition: torch.Tensor = None) -> torch.Tensor:
         """
         Process observations and actions into a sequence for the transformer.
 
@@ -173,6 +178,8 @@ class TransformerCritic(BaseCritic):
         action_features_flat = self.action_embedding(action_flat)  # [batch_size * chunk_size, action_embedding_dim]
         action_tokens = self.action_projection(action_features_flat)  # [batch_size * chunk_size, d_model]
         action_tokens = action_tokens.view(batch_size, chunk_size, -1)  # [batch_size, chunk_size, d_model]
+        if condition is not None:
+            action_tokens = action_tokens + self.reference_projection(condition)
 
         # Concatenate: [obs_token, action_tokens] -> [batch_size, 1 + chunk_size, d_model]
         input_sequence = torch.cat([obs_token, action_tokens], dim=1)
@@ -243,13 +250,17 @@ class TransformerCritic(BaseCritic):
         Note: SAC's modeling_sac.py calls this and then applies each critic's output_mlp separately.
         """
         # Same batch-size safety as forward()
+        condition = None
+        if self.reference_projection is not None:
+            condition = obs[self.config.sequence_condition_key]
+            obs = {key: value for key, value in obs.items() if key != self.config.sequence_condition_key}
         obs = self._remove_obs_keys(obs)
 
         obs_features = self.obs_feature_extractor(obs)
         batch_size = int(obs_features.size(0))
 
         if self.use_action and action is not None:
-            input_sequence = self._process_actions(obs_features, action, batch_size)
+            input_sequence = self._process_actions(obs_features, action, batch_size, condition)
         else:
             if self.obs_projection is not None:
                 obs_token = self.obs_projection(obs_features)
