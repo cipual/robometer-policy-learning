@@ -44,18 +44,33 @@ def main():
              patch.object(recording,'maybe_build_rollout_episode_logger'):
             recording.begin_rollout_save_episode(ConfigDict(inference_cfg=dict(publish_rate=15)), runtime, session)
         logger.set_episode_meta(clip_id='cross-env-fixture')
-        for step in range(16):
-            obs = observation(step)
-            client.observe(obs)
-            action = client.execution.pop()
+        recover = len(sys.argv)>3 and sys.argv[3]=='recover'
+        if recover:
+            from process.dsrl_strategy import DSRLRTCStrategy
+            strategy=DSRLRTCStrategy();strategy.bind_source_rtc(client);strategy.start_loop('test',None,None)
+            assert not strategy.control_observation(observation(0),'real')
+        count=28 if recover else 16
+        index=0
+        for step in range(count):
+            index=index+1 if recover else step
+            if recover and step==12:index+=20
+            obs = observation(index)
+            if recover:
+                while not strategy.control_observation(obs,'real'):
+                    if strategy._source_wait and strategy._source_wait.get('prepared_capture_time')==obs['_residual_capture_time']:
+                        index+=1;obs=observation(index)
+                    else:__import__('time').sleep(.002)
+            else:client.observe(obs)
+            action = strategy.pop_next_action() if recover else client.execution.pop()
             action[[6, 13]] = np.where(action[[6, 13]] >= 80, 100, 0)
             logger.record_step(Observation(images=obs['images'], state_qpos=obs['state']),
                                action, timestamp=obs['_residual_capture_time'])
             # A fake publication is acknowledged only inside this isolated fixture.
             client.record_execution(action, obs)
-            client.execution.published(action)
-        assert client.stop_requested
-        client.bind_observation_provider(lambda: observation(16))
+            strategy.published_action(action) if recover else client.execution.published(action)
+        if not recover:assert client.stop_requested
+        else:assert client.episode_id is not None and not client.execution_error
+        client.bind_observation_provider(lambda: observation(index+1))
         recording.mark_rollout_save_ready(runtime, 'stop')
         assert recording.score_rollout_episode(runtime,session,1)
         with patch.object(recording,'stop_collection_capture'):

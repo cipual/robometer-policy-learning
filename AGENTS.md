@@ -51,3 +51,11 @@
 - warmup 是独立 CPU torch.Generator(seed42) 每次推进的完整 iid 标准高斯 H50×32；前256个已奖励有效转移绕过 actor。Setup与编译热身使用隔离 RNG，不消耗采集噪声流，不创建回合。高斯不裁剪、不重复；replay 存 noise/noise_bound，warmup 样本可超出[-1,1]，保持原base先验。之后机械臂用DSRL actor，夹爪用同观测/前缀的独立高斯冻结VLA分支；warmup相同两路只解码一次。
 - RTC 的噪声决策发生在源步0、3、11、19…；观测加入已承诺五步动作的归一化70维及有效位（rtc_prefix71）。训练转移覆盖相邻决策之间真实发布的8条边，状态包含队列前缀；不是把旧5步冒充新噪声已经执行。启动0→3只保留原始事实，不建立错误8步bootstrap。gamma显式为0.995^8，禁用按H50自动指数；终止与时间截断仍分开处理。
 - 原actor/critic实际更新为0。H50与prefix71使模型形状改变，按seed42重新初始化；旧轨迹、569次实际发布、三路视频及所有checkpoint完整保留，旧72个不兼容replay仍不进入新buffer。当前版本3，总43条已使用1条、剩42条；训练后EVAL13条。数值回放与假发布检查不代表真机闭环验收。当前状态、耗时、恢复来源见 dsrl-online-261120 首页及 .manager/agent-notes/dense-rtc-*。
+
+- 2026-11-23 用户明确：在线RL按B返回（rollout_reset/console_reset）丢弃当前未保存回合，不保存三路录像/动作、不计算奖励、不进replay、不训练，也不消耗有效轨迹预算。运行中或已停止未保存都须通知DSRL后端删除暂存轨迹，释放Native编号；仅保留轻量丢弃事件与恢复checkpoint来维持真实发布计数和RNG。成功/失败评分后的正常保存训练流程不变。
+
+- 2026-11-23 用户确认采用异步奖励流水线与 learner/rollout 分工。rollout 只持有独立 actor，SAC/replay/优化器在 spawn 的 learner 进程；每回合开始同步原子发布的完整 actor，回合内参数与 warmup 状态固定。人工评分且 Native 三路录制保存成功后才排队计算奖励，奖励线程与后续采集、前序 SAC 更新重叠；未保存回合按 B 仍不计算奖励、不入 replay、不训练。SAC 更新数与轨迹预算不变，GPU1共置；actor发布频率、训练限速与热身在普通 train.json 中明确。learner checkpoint 与独立 rollout RNG 状态联合恢复，历史数据和优化器不重置。
+
+- 2026-11-24 用户明确 DSRL 源断续/预取超时应与 C-only 一样自动恢复。复用 Native DenseH8InferStrategy 的等待新源、丢弃旧预取、fresh prefix0 恢复循环；保留同一回合及三路录制，不把可恢复异常当作任务失败。后端按全局实际发布计数和段内RTC时钟记录 source_breaks，只排除跨断点/不完整窗口，前后有效TD继续训练，不补造跨断点endpoint或terminal。真正已结束回合仍须先评分保存或按B丢弃，不重用已关闭的RPC身份。协议/身份/数据损坏仍停止。
+
+- 2026-11-24 用户明确本轮断点恢复和软件修复继续使用同一个 W&B run：bpi5msei。从checkpoint metadata恢复run ID，保留模型/优化器/RNG及训练step；不因纯软件修复清空ID或另开run。历史已拆分run保留，当前唯一监控入口为bpi5msei。

@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 from pathlib import Path
 import threading
 import time
@@ -21,7 +22,10 @@ import uuid
 
 import cv2
 import numpy as np
-from tqdm import tqdm
+
+
+class SourceDiscontinuity(ValueError):
+    """A source segment ended; actual published facts still belong to this episode."""
 
 
 def materialize(observation):
@@ -78,14 +82,26 @@ class Episode:
     started_at: float = field(default_factory=time.monotonic)
     io_jobs: deque = field(default_factory=deque)
     directory: Path | None = None
+    queued: bool = False
+    actor_updates: int = 0
+    warmup: bool = True
+    segment_start: int = 0
+    source_breaks: list = field(default_factory=list)
+    segment_preserve_endpoint: bool = False
 
 
 class OnlineDSRL:
     def __init__(self, settings, frozen, reward, *, device):
-        from process.r1lite_dsrl import R1LiteDSRL
+        from process.r1lite_dsrl import R1LiteNoisePolicy
         self.settings, self.frozen, self.reward = settings, frozen, reward
         self.config_sha256 = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
-        self.agent = R1LiteDSRL(frozen.infer, reward, settings['learner'], device)
+        self.agent = R1LiteNoisePolicy(frozen.infer, settings['learner'], device)
+        self.device = device
+        self.backend = None
+        self.learner_status = dict(replay_chunks=0, actor_updates=0)
+        self.latest_checkpoint = None
+        self.policy_updates = -1
+        self.rollout_warmup = True
         self.output = Path(settings['output'])
         self.output.mkdir(parents=True, exist_ok=True)
         self.episodes = {}
@@ -96,9 +112,56 @@ class OnlineDSRL:
         self.lock = threading.RLock()
         self.worker = None
         self.training_error = None
-        self.training_pending = False
         self.validation_lock = threading.Lock()
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dsrl-recording')
+        self.reward_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dsrl-relabel')
+        self.learning_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dsrl-ingest')
+
+    @property
+    def training_pending(self):
+        return any(ep.queued and not ep.learned and not ep.error for ep in self.episodes.values())
+
+    def start(self, checkpoint=None):
+        if self.backend is not None:
+            return
+        from process.dsrl_learner import LearnerProcess
+        settings = {key: value for key, value in self.settings.items() if key != 'wandb_run'}
+        self.backend = LearnerProcess(settings, self.device, checkpoint)
+        initial = self.backend.initial
+        self.learner_status = dict(replay_chunks=initial['replay_chunks'], actor_updates=initial['actor_updates'])
+        self.latest_checkpoint = initial['checkpoint']
+        self.completed = initial['completed']
+        self._refresh_actor()
+
+    def _refresh_actor(self):
+        import torch
+        snapshot = torch.load(self.output / 'actor-latest.pt', map_location='cpu', weights_only=False)
+        self.agent.actor.load_state_dict(snapshot['actor'])
+        self.agent.actor.eval()
+        self.version, self.policy_updates = snapshot['policy_version'], snapshot['updates']
+        self.rollout_warmup = snapshot['replay_chunks'] < self.settings['learner']['sac']['learning_starts']
+        self.learner_status.update(replay_chunks=snapshot['replay_chunks'], actor_updates=snapshot['updates'])
+
+    def _save_rollout_state(self):
+        import torch
+        from process.dsrl_learner import atomic_save
+        state = dict(format='r1lite_dsrl_rollout_v1', config_sha256=self.config_sha256,
+                     environment_steps=self.environment_steps, prior_rng=self.agent.prior_rng.get_state(),
+                     torch_rng=torch.get_rng_state(),
+                     cuda_rng=torch.cuda.get_rng_state(self.agent.device)
+                         if self.agent.device.type == 'cuda' else None)
+        atomic_save(state, self.output / 'rollout-state.pt')
+
+    def _summary(self):
+        summary = dict(collected_trajectories=len(self.episodes), learned_trajectories=self.completed,
+                       trajectory_budget=self.settings['trajectories'], environment_steps=self.environment_steps,
+                       latest_checkpoint=self.latest_checkpoint, **self.learner_status,
+                       pending_trajectories=sum(ep.queued and not ep.learned for ep in self.episodes.values()),
+                       active_episode=self.active.episode_id if self.active else None,
+                       rollout_actor_updates=self.policy_updates, rollout_policy_version=self.version,
+                       complete=self.completed == self.settings['trajectories'], error=self.training_error)
+        self._write_record(self.output / 'training_summary.json', json.dumps(summary, indent=2) + '\n')
+        return summary
 
     def _directory(self, episode):
         if episode.directory is None:
@@ -121,7 +184,9 @@ class OnlineDSRL:
                       task=episode.task, published_steps=episode.published, closed=episode.closed,
                       end_reason=episode.reason, score=episode.score, learned=episode.learned,
                       error=episode.error, policy_version=episode.policy_version,
-                      action_control=episode.action_control)
+                      action_control=episode.action_control, queued=episode.queued,
+                      actor_updates=episode.actor_updates, warmup=episode.warmup,
+                      segment_start=episode.segment_start, source_breaks=episode.source_breaks)
         path = self._directory(episode) / 'episode.json'
         episode.io_jobs.append(self.writer.submit(self._write_record, path,
                                json.dumps(record, ensure_ascii=False, indent=2) + '\n'))
@@ -137,11 +202,18 @@ class OnlineDSRL:
         t = float(raw['_residual_capture_time'])
         if not np.isfinite(t) or (ep.source_time is not None and t <= ep.source_time):
             raise ValueError('DSRL source time must strictly advance')
+        if ep.source_time is None and ep.source_breaks:
+            previous = ep.source_breaks[-1]['last_source_time']
+            if previous is not None and t <= previous:
+                raise SourceDiscontinuity('Recovery requires a source newer than the interrupted segment')
         obs = materialize(raw)
         if obs['prompt'] != ep.task:
             raise ValueError('Task changed within an episode')
-        if ep.published and t - ep.source_time > self.settings['max_source_gap_s']:
-            raise ValueError('Discontinuous DSRL source observations')
+        # Prefix0 preparation holds the robot, including after an earlier
+        # segment published actions. Its latency is not an executed edge.
+        if (ep.published > ep.segment_start and ep.source_time is not None
+                and t - ep.source_time > self.settings['max_source_gap_s']):
+            raise SourceDiscontinuity('Discontinuous DSRL source observations')
         if ep.pending is not None:
             ep.frames.append(obs['images']['cam_high'].copy())
             pending = ep.pending
@@ -157,12 +229,18 @@ class OnlineDSRL:
                                 post_frame=obs['images']['cam_high'], chunk_id=pending['chunk_id'],
                                 chunk_row=pending['row']))
             ep.pending = None
-        elif not ep.published:
+        elif ep.published == ep.segment_start:
             # Initial VLA preparation happens while holding. Replace the
             # unpublished endpoint with the fresh source of the first command.
-            ep.frames[:] = [obs['images']['cam_high'].copy()]
+            frame = obs['images']['cam_high'].copy()
+            if not ep.frames:
+                ep.frames.append(frame)
+            elif not ep.segment_preserve_endpoint:
+                ep.frames[ep.published] = frame
+            initial = ('initial.npz' if ep.segment_start == 0
+                       else f'segment-{ep.segment_start:06d}-initial.npz')
             ep.io_jobs.append(self.writer.submit(np.savez_compressed,
-                                                self._directory(ep) / 'initial.npz', frame=ep.frames[0]))
+                                                self._directory(ep) / initial, frame=frame))
         ep.observation, ep.source_time = obs, t
         ep.image_source_times = dict(raw['_image_source_times'])
         ep.observations[ep.published] = raw
@@ -187,21 +265,26 @@ class OnlineDSRL:
             if float(raw['_residual_capture_time']) != message['source_time']:
                 raise ValueError('RTC generation source was not observed on this episode')
             prefix = np.asarray(message['prefix'], np.float32).reshape(-1, 14)
-            if step == 0:
+            segment_number = len(ep.source_breaks)
+            local_step = step - ep.segment_start
+            if local_step == 0:
                 if len(prefix) or ep.decision is not None:
                     raise ValueError('RTC initial generation must have prefix0')
             else:
-                if step % 8 != 3 or len(prefix) != 5:
+                if local_step % 8 != 3 or len(prefix) != 5:
                     raise ValueError('RTC prefetch requires the five committed commands at H8 minus5')
                 np.testing.assert_array_equal(prefix, ep.chunk['actions'][3:8])
         # Slow RPC must never hold the observation/publication lock. Control
         # continues through the already committed prefix while this runs.
         features, context_id = self.frozen.prepare(raw, prefix=prefix)
-        warmup = self.agent.buffer.size() < self.settings['learner']['sac']['learning_starts']
+        with self.lock:
+            if ep.closed or self.active is not ep or len(ep.source_breaks) != segment_number:
+                raise ValueError('Discarded RTC source cannot sample a new noise action')
+        warmup = self.rollout_warmup
         actions, noise, proposals = self.agent.select_chunk(
             {'dsrl_context_id': context_id}, features, warmup=warmup)
         with self.lock:
-            if ep.closed or self.active is not ep:
+            if ep.closed or self.active is not ep or len(ep.source_breaks) != segment_number:
                 raise ValueError('RTC proposal completed after the episode was closed')
             self._close_decision(ep, features, step)
             token = uuid.uuid4().hex
@@ -241,26 +324,17 @@ class OnlineDSRL:
                 if actions.shape != (cfg['chunk_size'], 14) or not np.isfinite(actions).all():
                     raise ValueError('Invalid frozen setup output')
                 return dict(ok=True, actions=actions, action_mode='qpos', validation_only=True)
-        # Updating an idle learner must not block the robot client's command
-        # loop behind a whole episode of gradient steps.
-        if self.training_pending:
-            kind = message.get('kind')
-            if kind in ('score', 'score_check'):
-                ep = self.episodes[int(message['recording_episode_index'])]
-                fields = message['fields']
-                if any(fields.get(key) != ep.score.get(key) for key in ('score', 'max_score')):
-                    raise ValueError('Outcome is already being used for training')
-                return dict(ok=True, processing=True)
-            raise ValueError('Wait for the previous trajectory reward/update before starting')
         with self.lock:
             if self.training_error:
                 raise RuntimeError(f'Learner stopped: {self.training_error}')
             kind = message.get('kind')
+            if kind == 'status':
+                if self.backend is not None and not self.backend.process.is_alive():
+                    raise RuntimeError('DSRL learner process is no longer alive')
+                return dict(ok=True, **self._summary())
             if kind == 'begin':
                 if self.active is not None:
                     raise ValueError('Finish the active DSRL episode first')
-                if self.training_pending:
-                    raise ValueError('Wait for the previous trajectory reward/update before starting')
                 if len(self.episodes) >= self.settings['trajectories']:
                     raise ValueError('The approved trajectory budget is exhausted')
                 index = int(message['recording_episode_index'])
@@ -268,11 +342,15 @@ class OnlineDSRL:
                     raise ValueError('Native recording episode index was already used')
                 if message['task'] != self.settings['task']:
                     raise ValueError('Unexpected PackTask instruction')
+                self.start()
+                self._refresh_actor()  # Never swap parameters inside an active RTC trajectory.
                 ep = Episode(uuid.uuid4().hex, index, message['task'], self.version,
                              dict(self.settings['action_control']))
+                ep.actor_updates, ep.warmup = self.policy_updates, self.rollout_warmup
                 self.episodes[index] = self.active = ep
                 self._record(ep)
-                return dict(ok=True, episode_id=ep.episode_id, policy_version=self.version)
+                return dict(ok=True, episode_id=ep.episode_id, policy_version=self.version,
+                            actor_updates=self.policy_updates, warmup=self.rollout_warmup)
             if kind in ('score', 'score_check'):
                 ep = self.episodes[int(message['recording_episode_index'])]
                 fields = message['fields']
@@ -281,7 +359,7 @@ class OnlineDSRL:
                     raise ValueError('Outcome score disagrees with the configured protocol')
                 target_changed = (ep.score is not None and
                                   (score, maximum) != (ep.score['score'], ep.score['max_score']))
-                if target_changed and (ep.learned or self.training_pending):
+                if target_changed and (ep.learned or ep.queued):
                     raise ValueError('Cannot silently change a label already used for training')
                 if kind == 'score_check':
                     return dict(ok=True)
@@ -291,12 +369,60 @@ class OnlineDSRL:
                     return dict(ok=True, training_excluded=ep.error or 'No valid executed transitions')
                 self._schedule(ep)
                 return dict(ok=True)
+            if kind == 'discard':
+                index = int(message['recording_episode_index'])
+                ep = self.episodes[index]
+                if ep.episode_id != message['episode_id'] or ep.learned or ep.queued:
+                    raise ValueError('Only this unsaved, unlearned trajectory can be discarded')
+                ep.closed, ep.reason, ep.error = True, 'discarded', 'Operator B/return: no save or learning'
+                if self.active is ep:
+                    self.active = None
+                self._check_io(ep, wait=True)
+                events = self.output / 'discarded'
+                events.mkdir(exist_ok=True)
+                self._write_record(events / f'{ep.episode_id}.json', json.dumps(dict(
+                    episode_id=ep.episode_id, recording_episode_index=index,
+                    published_steps=ep.published, reason=ep.error), indent=2) + '\n')
+                shutil.rmtree(self._directory(ep))
+                del self.episodes[index]
+                ep.frames.clear()
+                ep.transitions.clear()
+                self._save_rollout_state()
+                self._summary()
+                return dict(ok=True, discarded=True, training_excluded=True,
+                            checkpoint=self.latest_checkpoint)
             ep = self._episode(message)
             try:
+                if kind == 'censor':
+                    # No task outcome, no fabricated endpoint and no transition
+                    # across the outage. Keep all earlier valid eight-edge TDs.
+                    ep.segment_preserve_endpoint = ep.pending is None and bool(ep.frames)
+                    if ep.pending is not None:
+                        pending = ep.pending
+                        ep.io_jobs.append(self.writer.submit(np.savez_compressed,
+                            self._directory(ep)/f'censored-step-{ep.published-1:06d}.npz',
+                            **{key:value for key,value in pending.items() if key != 'image_source_times'},
+                            camera_keys=np.asarray(list(pending['image_source_times'])),
+                            image_source_times=np.asarray(list(pending['image_source_times'].values())),
+                            reason=str(message['reason'])))
+                        ep.frames.append(None)
+                    ep.pending = None
+                    ep.source_breaks.append(dict(published_step=ep.published,
+                        last_source_time=ep.source_time, reason=str(message['reason'])))
+                    ep.segment_start = ep.published
+                    ep.source_time, ep.observation, ep.decision, ep.chunk = None, None, None, None
+                    ep.observations.clear()
+                    ep.proposals.clear()
+                    ep.error = None
+                    self._record(ep)
+                    self._save_transitions(ep)
+                    self._save_rollout_state()
+                    return dict(ok=True, segment_start=ep.segment_start)
                 if kind == 'abort':
                     ep.closed, ep.reason, ep.error = True, 'unknown', message['error']
                     self.active = None
                     self._record(ep)
+                    self._save_rollout_state()
                     return dict(ok=True, training_excluded=True)
                 if kind == 'observe':
                     self._observe(ep, message['observation'])
@@ -342,9 +468,12 @@ class OnlineDSRL:
                     self._save_transitions(ep)
                     self.active = None
                     self._record(ep)
+                    self._save_rollout_state()
                     self._schedule(ep)
                     return dict(ok=True)
                 raise ValueError(f'Unsupported DSRL request: {kind}')
+            except SourceDiscontinuity:
+                raise
             except Exception as error:
                 ep.error = str(error)
                 if kind == 'end':
@@ -354,7 +483,7 @@ class OnlineDSRL:
                 raise
 
     def _schedule(self, ep):
-        if not ep.closed or ep.score is None or ep.learned or self.training_pending:
+        if not ep.closed or ep.score is None or ep.learned or ep.queued:
             return
         if ep.error or not ep.transitions:
             raise ValueError('An invalid or empty source trajectory cannot train the learner')
@@ -367,11 +496,17 @@ class OnlineDSRL:
         if not ep.transitions:
             raise ValueError('No complete transitions before the time limit')
         last = ep.transitions[-1]
-        last.done, last.truncated, last.success = not truncated, truncated, success
+        # A human outcome after an outage must not turn an earlier complete
+        # chunk into a fabricated terminal endpoint or receive a success bonus.
+        terminal_observed = last.frame_indices[-1] == ep.published
+        last.done = not truncated and terminal_observed
+        last.truncated = truncated or not terminal_observed
+        last.success = success and terminal_observed
         frames = ep.frames[:last.frame_indices[-1] + 1]
-        self.training_pending = True
-        self.worker = threading.Thread(target=self._learn, args=(ep, frames), daemon=False)
-        self.worker.start()
+        ep.queued = True
+        labels = self.reward_worker.submit(self._reward_episode, ep, frames)
+        self.worker = self.learning_worker.submit(self._learn, ep, labels)
+        self._summary()
 
     def _save_transitions(self, ep):
         import torch
@@ -403,78 +538,70 @@ class OnlineDSRL:
             time.sleep(0.1)
         raise TimeoutError('Native recording did not finish before reward/learning')
 
-    def _learn(self, ep, frames):
+    def _reward_episode(self, ep, frames):
+        # B/return remains a true discard: only a scored, saved recording may
+        # enter the reward queue. Reward inference overlaps subsequent rollout
+        # and the learner's updates on earlier accepted trajectories.
+        self._wait_recording(ep)
+        self._check_io(ep, wait=True)
+        self._save_transitions(ep)
+        from process.r1lite_dsrl import score_transitions
+        progress, success = score_transitions(self.reward, self.settings['learner'], frames,
+                                             ep.transitions, ep.task, ep.episode_id)
+        rewards = progress - self.settings['learner']['step_penalty'] + np.asarray(
+            [item.success for item in ep.transitions]) * self.settings['learner']['success_bonus']
+        np.savez_compressed(self._directory(ep) / 'rewards.npz', progress=progress,
+                            success_prediction=success, reward=rewards,
+                            endpoint_indices=[item.frame_indices[-1] for item in ep.transitions])
+        outcome = dict(episode_id=ep.episode_id, recording_episode_index=ep.recording_index,
+                       published_steps=ep.published, rewarded_chunks=len(ep.transitions),
+                       progress_mean=float(progress.mean()), success_prediction_mean=float(success.mean()),
+                       reward_mean=float(rewards.mean()), operator_success=bool(ep.transitions[-1].success))
+        print(json.dumps(outcome), flush=True)
+        if self.settings.get('wandb_run'):
+            self.settings['wandb_run'].log({f'episode/{key}': value for key, value in outcome.items()
+                                             if key != 'episode_id'})
+        ep.frames.clear()
+        return outcome
+
+    def _learn(self, ep, labels):
         try:
-            self._wait_recording(ep)
-            self._check_io(ep, wait=True)
-            self._save_transitions(ep)
-            labels = self.agent.submit_episode(frames, ep.transitions, ep.task, ep.episode_id)
-            self.agent.collect_rewards(wait=True)
-            progress, success = labels.result()
-            rewards = progress - self.settings['learner']['step_penalty'] + np.asarray(
-                [item.success for item in ep.transitions]) * self.settings['learner']['success_bonus']
-            np.savez_compressed(self._directory(ep) / 'rewards.npz', progress=progress,
-                                success_prediction=success, reward=rewards,
-                                endpoint_indices=[item.frame_indices[-1] for item in ep.transitions])
-            outcome = dict(episode_id=ep.episode_id, recording_episode_index=ep.recording_index,
-                           published_steps=ep.published, rewarded_chunks=len(ep.transitions),
-                           progress_mean=float(progress.mean()), success_prediction_mean=float(success.mean()),
-                           reward_mean=float(rewards.mean()), operator_success=bool(ep.transitions[-1].success))
-            print(json.dumps(outcome), flush=True)
-            if self.settings.get('wandb_run'):
-                self.settings['wandb_run'].log({f'episode/{key}': value for key, value in outcome.items()
-                                                 if key != 'episode_id'})
-            updates = len(ep.transitions) * self.settings['updates_per_transition']
-            metrics_path = self.output / 'metrics.jsonl'
-            with self.lock:
-                for _ in tqdm(range(updates), desc=f'SAC episode {ep.recording_index}', mininterval=10):
-                    metrics = self.agent.train_after_episode(self.agent.buffer.size())
-                    if metrics:
-                        values = {key: float(value) for key, value in metrics.items()}
-                        if not np.isfinite(list(values.values())).all():
-                            raise ValueError('Non-finite online SAC metrics')
-                        row = dict(episode_id=ep.episode_id, environment_steps=self.environment_steps,
-                                   updates=self.agent.algorithm._n_updates,
-                                   actor_lr=self.agent.algorithm.actor_optimizer.param_groups[0]['lr'],
-                                   critic_lr=self.agent.algorithm.critic_optimizer.param_groups[0]['lr'], **values)
-                        with metrics_path.open('a') as stream:
-                            stream.write(json.dumps(row) + '\n')
-                        if row['updates'] % self.settings['log_every'] == 0:
-                            print(json.dumps(row), flush=True)
-                        if self.settings.get('wandb_run'):
-                            self.settings['wandb_run'].log({f'train/{key}': value for key, value in row.items()
-                                                              if key != 'episode_id'})
-                self.completed += 1
-                self.version += 1
-                ep.learned = True
-                self.agent.save_checkpoint(self.output / 'ckpt' / f'episode-{self.completed:04d}.pt',
-                                           environment_steps=self.environment_steps, episodes=self.completed,
-                                           metadata=dict(config_sha256=self.config_sha256,
-                                               learned_episode_ids=[item.episode_id for item in self.episodes.values()
-                                                                    if item.learned],
-                                               policy_version=self.version,
-                                               wandb_run_id=self.settings['wandb_run'].id
-                                                   if self.settings.get('wandb_run') else None))
-                self._record(ep)
-                summary = dict(collected_trajectories=len(self.episodes), learned_trajectories=self.completed,
-                               trajectory_budget=self.settings['trajectories'], environment_steps=self.environment_steps,
-                               replay_chunks=self.agent.buffer.size(), actor_updates=self.agent.algorithm._n_updates,
-                               latest_checkpoint=str(self.output / 'ckpt' / f'episode-{self.completed:04d}.pt'),
-                               complete=self.completed == self.settings['trajectories'])
-                (self.output / 'training_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-                ep.frames.clear()
+            labels.result()
+            if self.training_error:
+                raise RuntimeError('A preceding accepted trajectory failed; later updates are stopped')
+            self.backend.commands.put(dict(directory=str(self._directory(ep)), episode_id=ep.episode_id,
+                recording_index=ep.recording_index, environment_steps=self.environment_steps,
+                wandb_run_id=self.settings['wandb_run'].id if self.settings.get('wandb_run') else None))
+            while True:
+                event = self.backend.receive()
+                if event['kind'] == 'metrics':
+                    if self.settings.get('wandb_run'):
+                        self.settings['wandb_run'].log({f'train/{key}': value
+                            for key, value in event['values'].items() if key != 'episode_id'})
+                    continue
+                if event['kind'] != 'complete' or event['episode_id'] != ep.episode_id:
+                    raise RuntimeError(f'Unexpected learner completion: {event}')
+                with self.lock:
+                    ep.learned = True
+                    self.completed = event['completed']
+                    self.latest_checkpoint = event['checkpoint']
+                    self.learner_status = {key: event[key] for key in ('replay_chunks', 'actor_updates')}
+                    self._record(ep)
+                    self._summary()
+                break
         except Exception as error:
             traceback.print_exc()
-            self.training_error = str(error)
-            ep.error = str(error)
-            self._record(ep)
-        finally:
-            self.training_pending = False
+            with self.lock:
+                self.training_error = str(error)
+                ep.error = str(error)
+                self._record(ep)
+                self._summary()
 
     def close(self):
-        if self.worker:
-            self.worker.join()
-        self.agent.__exit__(None, None, None)
+        self.reward_worker.shutdown(wait=True)
+        self.learning_worker.shutdown(wait=True)
+        if self.backend is not None:
+            self.backend.close()
         self.writer.shutdown(wait=True)
 
     def disconnect(self, episode_id):
@@ -487,17 +614,30 @@ class OnlineDSRL:
 
     def resume(self, checkpoint):
         import torch
-        counters = self.agent.load_checkpoint(checkpoint)
+        self.start(checkpoint)
+        counters = torch.load(checkpoint, map_location='cpu', weights_only=False)
         metadata = counters['metadata']
         if metadata['config_sha256'] != self.config_sha256:
             raise ValueError('Online DSRL configuration changed; cannot continue the same run')
         learned = set(metadata['learned_episode_ids'])
-        self.completed, self.version = counters['episodes'], metadata['policy_version']
+        self.completed = counters['episodes']
+        rollout_path = self.output / 'rollout-state.pt'
+        rollout = (torch.load(rollout_path, map_location='cpu', weights_only=False)
+                   if rollout_path.exists() else counters.get('rollout_state', counters))
+        if 'config_sha256' in rollout and rollout['config_sha256'] != self.config_sha256:
+            raise ValueError('Rollout resume configuration changed')
+        self.agent.prior_rng.set_state(rollout['prior_rng'].cpu())
+        torch.set_rng_state(rollout['torch_rng'].cpu())
+        if self.agent.device.type == 'cuda':
+            torch.cuda.set_rng_state(rollout['cuda_rng'].cpu(), self.agent.device)
         for path in sorted((self.output / 'replay').glob('*/episode.json')):
             row = json.loads(path.read_text())
             ep = Episode(row['episode_id'], row['recording_episode_index'], row['task'])
+            ep.directory = path.parent
             ep.policy_version = row['policy_version']
             ep.action_control = row.get('action_control')
+            ep.actor_updates, ep.warmup = row.get('actor_updates', 0), row.get('warmup', True)
+            ep.segment_start, ep.source_breaks = row.get('segment_start', 0), row.get('source_breaks', [])
             ep.published, ep.closed, ep.reason = row['published_steps'], row['closed'], row['end_reason']
             ep.score, ep.error, ep.learned = row['score'], row['error'], ep.episode_id in learned
             self.episodes[ep.recording_index] = ep
@@ -512,17 +652,26 @@ class OnlineDSRL:
                         with np.load(path.parent / 'initial.npz', allow_pickle=False) as data:
                             ep.frames = [data['frame'].copy()]
                         for index in range(ep.transitions[-1].frame_indices[-1]):
-                            with np.load(path.parent / f'step-{index:06d}.npz', allow_pickle=False) as data:
-                                ep.frames.append(data['post_frame'].copy())
+                            step_path = path.parent / f'step-{index:06d}.npz'
+                            segment_path = path.parent / f'segment-{index+1:06d}-initial.npz'
+                            if step_path.exists():
+                                with np.load(step_path, allow_pickle=False) as data:
+                                    ep.frames.append(data['post_frame'].copy())
+                            else:
+                                with np.load(segment_path, allow_pickle=False) as data:
+                                    ep.frames.append(data['frame'].copy())
             self._record(ep)
-        self.environment_steps = sum(ep.published for ep in self.episodes.values())
+        discarded_steps = sum(json.loads(path.read_text())['published_steps']
+                              for path in (self.output / 'discarded').glob('*.json'))
+        self.environment_steps = sum(ep.published for ep in self.episodes.values()) + discarded_steps
+        self._save_rollout_state()
+        self._summary()
         return metadata['wandb_run_id']
 
     def resume_pending(self):
         for ep in self.episodes.values():
             if ep.closed and ep.score is not None and not ep.learned and not ep.error:
                 self._schedule(ep)
-                break
 
 
 def main():
@@ -557,11 +706,12 @@ def main():
         learner = OnlineDSRL(cfg, frozen, reward, device='cuda:0')
         # Warm inference and sampling kernels without advancing collection RNG.
         with torch.random.fork_rng(devices=[0]):
-            learner.agent.algorithm.actor.act({key: torch.zeros((1, size), device='cuda:0')
+            learner.agent.actor.act({key: torch.zeros((1, size), device='cuda:0')
                                               for key, size in cfg['learner']['features'].items()},
                                              deterministic=False)
             torch.cuda.synchronize()
         run_id = learner.resume(args.resume) if args.resume else None
+        learner.start()
         run = wandb.init(project=cfg['wandb_project'], name=cfg['run_name'], group=cfg['run_group'],
                          config=cfg, dir=cfg['output'], mode=cfg['wandb_mode'],
                          id=run_id, resume='must' if run_id else None)
@@ -587,10 +737,11 @@ def main():
                         result = learner.request(request)
                         if request['kind'] == 'begin':
                             owned_episode = result['episode_id']
-                        elif request['kind'] == 'end':
+                        elif request['kind'] in ('end', 'discard', 'abort'):
                             owned_episode = None
                     except Exception as error:
-                        result = dict(ok=False, error=str(error))
+                        result = dict(ok=False, error=str(error), error_kind=(
+                            'source_discontinuity' if isinstance(error, SourceDiscontinuity) else 'fatal'))
                     connection.send(packer.pack(result))
             finally:
                 learner.disconnect(owned_episode)

@@ -7,6 +7,7 @@ from core.registry import POLICY_REGISTRY
 from policy_client.base import PolicyRequestError
 from policy_client.openpi import OpenPiPolicyClient
 from policy_client._dense_execution import DenseExecution
+from policy_client._dense_execution import DenseSourceDiscontinuity
 from openpi_client import msgpack_numpy
 from openpi_client.websocket_client_policy import WebsocketClientPolicy
 
@@ -23,6 +24,8 @@ class DSRLPolicyClient(OpenPiPolicyClient):
         self._rpc_lock = threading.RLock()
         self._prefetch_client = WebsocketClientPolicy(host, port)
         self.episode_id = None
+        self.segment_start = 0
+        self._recording_episode_id = None
         self.stop_requested = False
         self.execution_error = None
         self._observation_provider = None
@@ -51,8 +54,12 @@ class DSRLPolicyClient(OpenPiPolicyClient):
                     raise ValueError(raw)
                 reply = msgpack_numpy.unpackb(raw)
                 if not reply.get('ok', True):
+                    if reply.get('error_kind') == 'source_discontinuity':
+                        raise DenseSourceDiscontinuity(reply['error'])
                     raise ValueError(reply['error'])
                 return reply
+        except DenseSourceDiscontinuity:
+            raise
         except Exception as error:
             raise PolicyRequestError(str(error)) from error
 
@@ -60,7 +67,7 @@ class DSRLPolicyClient(OpenPiPolicyClient):
         # A separate socket prevents slow VLA generation from blocking factual
         # observe/publish acknowledgements on the control connection.
         reply = self._prefetch_client.infer(dict(kind='prefetch', episode_id=self.episode_id,
-            source_step=frame['frame_index'], source_time=frame['capture_time'], prefix=prefix))
+            source_step=self.segment_start+frame['frame_index'], source_time=frame['capture_time'], prefix=prefix))
         if not reply.get('ok', True):
             raise PolicyRequestError(reply['error'])
         return reply
@@ -74,6 +81,8 @@ class DSRLPolicyClient(OpenPiPolicyClient):
     def begin_episode(self, task, recording_episode_index):
         reply = self._request(dict(kind='begin', task=task, recording_episode_index=recording_episode_index))
         self.episode_id = reply['episode_id']
+        self.segment_start = 0
+        self._recording_episode_id = self.episode_id
         self.recording_episode_index = recording_episode_index
         self.stop_requested = False
         self.execution_error = None
@@ -81,11 +90,39 @@ class DSRLPolicyClient(OpenPiPolicyClient):
         return dict(policy_episode_id=self.episode_id, policy_version=reply['policy_version'],
                     policy_sample_contract='rtc_generation_clock_prefix5_h8_v1')
 
+    def validate_episode_resume(self):
+        """A stopped recording is still saveable, but its closed RPC cannot resume."""
+        if self.episode_id is None or self.execution_error:
+            reason = self.execution_error or 'the previous trajectory has ended'
+            raise PolicyRequestError(
+                f'DSRL trajectory cannot resume: {reason}. Save/score the recording or press B '
+                'to discard it, then reset and Setup before starting a new trajectory.')
+
+    @property
+    def clock_id(self):
+        return f'{self.episode_id}:{self.segment_start}'
+
+    @property
+    def fatal_error(self):
+        return self.execution_error
+
+    def published_action(self, action):
+        self.execution.published(action)
+
+    def censor_execution(self, reason, *, wait=True):
+        """Keep the episode and its acknowledged commands; restart only RTC state."""
+        reply = self._request(dict(kind='censor', episode_id=self.episode_id, reason=str(reason)))
+        self.segment_start = reply['segment_start']
+        self.execution.censor(reason)
+        self.execution_error = None
+
     def observe(self, observation):
         raw = self._raw(observation)
         try:
             self._request(dict(kind='observe', episode_id=self.episode_id, observation=raw))
             self.execution.observe(raw, raw['_residual_capture_time'])
+        except (DenseSourceDiscontinuity, TimeoutError):
+            raise
         except Exception as error:
             self.execution_error = str(error)
             raise
@@ -133,7 +170,23 @@ class DSRLPolicyClient(OpenPiPolicyClient):
             self.execution.reset()
 
     def freeze_execution(self):
-        self.execution_error = 'RTC source or command alignment failed; exclude the interrupted trajectory'
+        self.execution_error = (self.execution_error or
+            'RTC source or command alignment failed; exclude the interrupted trajectory')
+        self.execution.reset()
+
+    def discard_episode(self):
+        """B/return cancels this recording, including an already stopped unsaved one."""
+        if self._recording_episode_id is None:
+            return
+        if self.execution.future is not None:
+            try:
+                self.execution.future.result(timeout=self.metadata['actor_deadline_s'])
+            except Exception:
+                # A failed/late proposal must not turn discard into a saved end.
+                pass
+        self._request(dict(kind='discard', episode_id=self._recording_episode_id,
+                           recording_episode_index=self.recording_episode_index))
+        self.episode_id = self._recording_episode_id = None
         self.execution.reset()
 
     def submit_episode_score(self, recording_episode_index, fields):

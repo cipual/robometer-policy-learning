@@ -43,34 +43,45 @@ def compose_qpos_actions(result, chunk_size, *, frozen_grippers):
     return actions, branches
 
 
-class R1LiteDSRL:
-    def __init__(self, frozen_infer: Callable, reward_client, config, device):
+def noise_model_spaces(config):
+    features = gym.spaces.Dict({key: gym.spaces.Box(-np.inf, np.inf, shape=(size,), dtype=np.float32)
+                               for key, size in config['features'].items()})
+    bound = config['noise_bound']
+    noise = gym.spaces.Box(-bound, bound, shape=(config['noise_dim'],), dtype=np.float32)
+    return noise, dict(observation_space=features, action_space=noise, chunk_size=config['model_horizon'],
+                      use_language_embeddings=False, dinov2_model=None, dinov2_processor=None,
+                      featurizer={key: [384] for key in config['features']})
+
+
+def score_transitions(reward_client, config, frames, transitions, task, episode_id):
+    executed = [index for transition in transitions for index in transition.frame_indices]
+    if (not executed or executed != sorted(set(executed)) or executed[0] < 1
+            or executed[-1] >= len(frames) or any(frame is None for frame in frames)):
+        raise ValueError('Valid transitions require ordered real post-action frames')
+    for transition in transitions:
+        if transition.frame_indices != list(range(transition.frame_indices[0], transition.frame_indices[-1]+1)):
+            raise ValueError('A transition cannot cross a censored source window')
+    indices = [transition.frame_indices[-1] for transition in transitions]
+    parts = []
+    batch_size = config['reward_batch_size']
+    for start in tqdm(range(0, len(indices), batch_size), desc=f'Robometer {episode_id[:8]}', mininterval=10):
+        batch = indices[start:start + batch_size]
+        parts.append(np.asarray(reward_client.predict(frames[:batch[-1] + 1], batch, task, episode_id),
+                                dtype=np.float32))
+    return np.concatenate(parts, axis=1)
+
+
+class R1LiteNoisePolicy:
+    """Rollout-only actor; no replay, critic, optimizer or reward worker."""
+    def __init__(self, frozen_infer: Callable, config, device):
         self.frozen_infer = frozen_infer
-        self.reward_client = reward_client
         self.config = config
         self.device = torch.device(device)
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="robometer")
-        self.pending = []
-        self.buffer = ReplayBuffer(capacity=config["capacity"])
         self.prior_rng = torch.Generator(device='cpu').manual_seed(config['warmup_seed'])
-        features = gym.spaces.Dict({key: gym.spaces.Box(-np.inf, np.inf, shape=(size,), dtype=np.float32)
-                                    for key, size in config["features"].items()})
-        bound = config["noise_bound"]
-        noise = gym.spaces.Box(-bound, bound, shape=(config["noise_dim"],), dtype=np.float32)
-        common = {"observation_space": features, "action_space": noise, "chunk_size": config["model_horizon"],
-                  "use_language_embeddings": False, "dinov2_model": None, "dinov2_processor": None,
-                  "featurizer": {key: [384] for key in config["features"]}}
-        actor = TransformerActor(TransformerActorConfig(**common, **config["actor"])).to(self.device)
-        critic = TransformerCritic(TransformerCriticConfig(**common, **config["critic"], use_action=True)).to(self.device)
-        self.algorithm = SACConfig(actor=actor, critic=critic, action_space=noise, buffer=self.buffer,
-                                   **config["sac"]).create()
+        _, common = noise_model_spaces(config)
+        self.actor = TransformerActor(TransformerActorConfig(**common, **config['actor'])).to(self.device).eval()
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.executor.shutdown(wait=True)
-
+    @torch.inference_mode()
     def select_chunk(self, vla_observation, features, deterministic=False, *, warmup=False):
         obs = {}
         for key, size in self.config["features"].items():
@@ -78,21 +89,38 @@ class R1LiteDSRL:
             if feature.shape != (size,) or not np.isfinite(feature).all():
                 raise ValueError(f"Invalid DSRL observation feature: {key}")
             obs[key] = torch.tensor(feature[None], device=self.device)
-        # Exactly the independent CPU Gaussian generator used by Dense base.
-        # Never clip/repeat this prior: H50 iid Gaussian is the warmup policy.
         prior = torch.randn((self.config['model_horizon'], self.config['noise_dim']),
                             generator=self.prior_rng).numpy()
         if warmup:
             raw_noise = prior
         else:
-            noise, _ = self.algorithm.actor.act(obs, deterministic=deterministic)
+            noise, _ = self.actor.act(obs, deterministic=deterministic)
             raw_noise = noise[0].cpu().numpy()
         result = self.frozen_infer(vla_observation, noise=raw_noise, baseline_noise=prior)
-        actions, proposals = compose_qpos_actions(result, self.config['chunk_size'],
-                                                 frozen_grippers=True)
+        actions, proposals = compose_qpos_actions(result, self.config['chunk_size'], frozen_grippers=True)
         proposals['baseline_noise'] = prior.copy()
         proposals['noise_source'] = np.asarray('base_gaussian_warmup' if warmup else 'dsrl_actor')
-        return actions, raw_noise / self.config["noise_bound"], proposals
+        return actions, raw_noise / self.config['noise_bound'], proposals
+
+
+class R1LiteDSRL(R1LiteNoisePolicy):
+    def __init__(self, frozen_infer: Callable, reward_client, config, device):
+        super().__init__(frozen_infer, config, device)
+        self.reward_client = reward_client
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="robometer")
+        self.pending = []
+        self.buffer = ReplayBuffer(capacity=config["capacity"])
+        noise, common = noise_model_spaces(config)
+        critic = TransformerCritic(TransformerCriticConfig(**common, **config["critic"], use_action=True)).to(self.device)
+        self.algorithm = SACConfig(actor=self.actor, critic=critic, action_space=noise, buffer=self.buffer,
+                                   **config["sac"]).create()
+        self.actor.train()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.executor.shutdown(wait=True)
 
     def succeeded(self, frames, task, episode_id):
         if self.config["success_threshold"] is None:
@@ -108,22 +136,7 @@ class R1LiteDSRL:
         return future
 
     def _scores(self, frames, transitions, task, episode_id):
-        executed = [index for transition in transitions for index in transition.frame_indices]
-        if executed != list(range(executed[0], len(frames))):
-            raise ValueError("One post-action RGB frame is required for each executed control step")
-        # A DSRL environment step is one executed noise chunk. Query the dense
-        # progress model at that step's actual endpoint, retaining its causal
-        # context from all intervening control-source frames.
-        indices = [transition.frame_indices[-1] for transition in transitions]
-        # Bound per-request activation memory while retaining the episode prefix.
-        batch_size = self.config["reward_batch_size"]
-        parts = []
-        for start in tqdm(range(0, len(indices), batch_size), desc=f"Robometer {episode_id[:8]}",
-                          mininterval=10):
-            batch = indices[start:start + batch_size]
-            progress, success = self.reward_client.predict(frames[:batch[-1] + 1], batch, task, episode_id)
-            parts.append(np.asarray([progress, success], dtype=np.float32))
-        return np.concatenate(parts, axis=1)
+        return score_transitions(self.reward_client, self.config, frames, transitions, task, episode_id)
 
     def collect_rewards(self, wait=False):
         count = 0
